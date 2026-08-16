@@ -59,6 +59,17 @@ git clone https://github.com/NousResearch/Hermes-Bot-Mode ~/.hermes/desktop-plug
 
 Then reload plugins in the Hermes desktop app (Ctrl+K → "Reload desktop plugins") or restart the app. A **Bots** tab appears next to Sessions, and a **Routines** tile docks beside the conversation.
 
+### Check for updates
+
+Use the cloud-download button in the **Bots** header or run **Check for Bot Mode updates** from the command palette. Checking, applying, and reloading are separate steps:
+
+1. **Check** compares the Desktop-local `hermes-bots/plugin.js` with `main` on GitHub. It does not inspect or update a remote gateway host.
+2. **Apply** depends on how Bot Mode was installed:
+   - **Git checkout:** Bot Mode never overwrites the checkout or runs Git for you. Resolve local changes, detached HEAD, or a non-main branch first, then update explicitly with `git status --short`, `git fetch origin main`, and `git merge --ff-only origin/main`.
+   - **Copied `plugin.js`:** after explicit confirmation, supported Desktop builds write a unique same-directory temporary candidate, re-read and Git-blob-SHA verify it, then use rename operations plus a backup for rollback-safe replacement. Success is reported only after the final installed file verifies; the backup is then removed best-effort.
+   - **Older Desktop builds:** if the bridge cannot identify Git installs or lacks `writeTextFile`, `renamePath`, or `trashPath`, Bot Mode does not fall back to an in-place write. Download the current `plugin.js` and replace the installed copy manually.
+3. **Reload:** Desktop watches plugin files and should reload a successfully replaced copy. If it does not, use Ctrl/Cmd+K → **Reload desktop plugins** or restart Desktop. The updater does not call a reload API.
+
 ### Requirements
 
 - Hermes desktop app with the plugin SDK (any recent build)

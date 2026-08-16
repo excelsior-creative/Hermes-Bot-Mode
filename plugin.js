@@ -69,8 +69,367 @@ const ROSTER_KEY = [ID, 'roster']
 const ROUTINES_KEY = [ID, 'routines']
 const NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/
 
+const BOT_MODE_UPDATE_API_URL =
+  'https://api.github.com/repos/NousResearch/Hermes-Bot-Mode/contents/plugin.js?ref=main'
+const BOT_MODE_REPOSITORY_URL = 'https://github.com/NousResearch/Hermes-Bot-Mode'
+
+async function gitBlobSha(content) {
+  const source = new TextEncoder().encode(content)
+  const prefix = new TextEncoder().encode(`blob ${source.byteLength}\0`)
+  const input = new Uint8Array(prefix.byteLength + source.byteLength)
+  input.set(prefix)
+  input.set(source, prefix.byteLength)
+  const digest = await crypto.subtle.digest('SHA-1', input)
+
+  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')
+}
+
+function parseGitHubContents(payload) {
+  if (
+    !payload ||
+    payload.type !== 'file' ||
+    payload.encoding !== 'base64' ||
+    typeof payload.content !== 'string' ||
+    !/^[0-9a-f]{40}$/i.test(payload.sha || '')
+  ) {
+    throw new Error('GitHub did not return a valid GitHub file payload.')
+  }
+
+  const compact = payload.content.replace(/\s/g, '')
+
+  if (!compact || !/^[A-Za-z0-9+/]*={0,2}$/.test(compact) || compact.length % 4 !== 0) {
+    throw new Error('GitHub did not return a valid GitHub file payload.')
+  }
+
+  let bytes
+  try {
+    const binary = atob(compact)
+    bytes = Uint8Array.from(binary, char => char.charCodeAt(0))
+  } catch {
+    throw new Error('GitHub did not return a valid GitHub file payload.')
+  }
+
+  let source
+  try {
+    source = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+  } catch {
+    throw new Error('GitHub did not return a valid GitHub file payload.')
+  }
+
+  if (!source.trim()) {
+    throw new Error('GitHub did not return a valid GitHub file payload.')
+  }
+
+  return {
+    source,
+    sha: payload.sha.toLowerCase(),
+    url: typeof payload.html_url === 'string' ? payload.html_url : BOT_MODE_REPOSITORY_URL
+  }
+}
+
+function classifyBotModeUpdate(localSha, remoteSha) {
+  if (!/^[0-9a-f]{40}$/i.test(localSha || '') || !/^[0-9a-f]{40}$/i.test(remoteSha || '')) {
+    return 'error'
+  }
+
+  return localSha.toLowerCase() === remoteSha.toLowerCase() ? 'current' : 'update'
+}
+
+function readDesktopPluginSource(result) {
+  if (!result || typeof result !== 'object') {
+    throw new Error('The Desktop file result is malformed.')
+  }
+  if (result.binary === true) {
+    throw new Error('The Desktop file result is binary, not plugin source text.')
+  }
+  if (result.truncated === true) {
+    throw new Error('The Desktop file result is truncated and cannot be safely used.')
+  }
+  if (typeof result.text !== 'string') {
+    throw new Error('The Desktop file result does not contain text.')
+  }
+
+  return result.text
+}
+
+function gitInstallInstructions(pluginDir, status) {
+  const dirty = Array.isArray(status.changed) ? status.changed.length > 0 : Boolean(status.changed)
+  const branch = status.branch || '(unknown)'
+  const cautions = []
+
+  if (dirty) cautions.push('This checkout has local changes; preserve or resolve them before updating.')
+  if (status.detached) cautions.push('This checkout has a detached HEAD; return to a branch before updating.')
+  if (!status.detached && branch !== 'main') {
+    cautions.push(`This checkout is on ${branch}, not main; switch deliberately before updating.`)
+  }
+
+  return [
+    `Bot Mode is a Git checkout at ${pluginDir}. It was not overwritten.`,
+    ...cautions,
+    'Run these commands in a terminal when the checkout is clean and on main:',
+    `cd ${JSON.stringify(pluginDir)}`,
+    'git status --short',
+    'git fetch origin main',
+    'git merge --ff-only origin/main'
+  ].join('\n')
+}
+
+function unavailableGitStatusInstructions(pluginDir, reason) {
+  return [
+    `An update is available, but ${reason}. The installed plugin was not overwritten.`,
+    'Inspect and update this possible Git checkout manually:',
+    `cd ${JSON.stringify(pluginDir)}`,
+    'git status --short',
+    'git fetch origin main',
+    'git merge --ff-only origin/main'
+  ].join('\n')
+}
+
+async function fetchBotModeUpdate(fetchImpl) {
+  if (typeof fetchImpl !== 'function') throw new Error('Network fetch is unavailable in this Desktop build.')
+
+  const controller = new AbortController()
+  const timeout = setTimeout(() => controller.abort(), 10000)
+  let response
+  try {
+    response = await fetchImpl(BOT_MODE_UPDATE_API_URL, {
+      cache: 'no-store',
+      headers: { Accept: 'application/vnd.github+json' },
+      signal: controller.signal
+    })
+  } catch (error) {
+    if (error?.name === 'AbortError') throw new Error('The Bot Mode update check timed out.')
+    throw error
+  } finally {
+    clearTimeout(timeout)
+  }
+
+  if (!response?.ok) {
+    const rateLimited = response?.status === 403 || response?.status === 429
+    throw new Error(
+      rateLimited
+        ? 'GitHub rate-limited the Bot Mode update check. Try again later.'
+        : `GitHub update check failed (HTTP ${response?.status || 'unknown'}).`
+    )
+  }
+
+  let payload
+  try {
+    payload = await response.json()
+  } catch {
+    throw new Error('GitHub returned a malformed update response.')
+  }
+
+  const remote = parseGitHubContents(payload)
+  if ((await gitBlobSha(remote.source)) !== remote.sha) {
+    throw new Error('GitHub returned update content that did not match its blob SHA.')
+  }
+
+  return remote
+}
+
+async function runBotModeUpdateCheck(dependencies = {}) {
+  const bridge = dependencies.bridge
+  const notify = typeof dependencies.notify === 'function' ? dependencies.notify : () => undefined
+
+  if (
+    !bridge ||
+    typeof bridge.desktopPluginsRoot !== 'function' ||
+    typeof bridge.readFileText !== 'function'
+  ) {
+    throw new Error('The Desktop bridge cannot read the local Bot Mode plugin in this build.')
+  }
+
+  let root
+  let localSource
+  const pluginDirSuffix = 'hermes-bots'
+  try {
+    root = await bridge.desktopPluginsRoot()
+    if (typeof root !== 'string' || !root) throw new Error('Desktop plugins root is unavailable.')
+    const separator = root.endsWith('/') || root.endsWith('\\') ? '' : '/'
+    const pluginDir = `${root}${separator}${pluginDirSuffix}`
+    const installedPluginPath = `${pluginDir}/plugin.js`
+    localSource = readDesktopPluginSource(await bridge.readFileText(installedPluginPath))
+
+    const [localSha, remote] = await Promise.all([
+      gitBlobSha(localSource),
+      fetchBotModeUpdate(dependencies.fetch)
+    ])
+    const classification = classifyBotModeUpdate(localSha, remote.sha)
+
+    if (classification === 'current') {
+      notify({ kind: 'success', title: 'Bot Mode is up to date', message: 'The installed plugin matches main.' })
+      return { kind: 'current', localSha, remote }
+    }
+    if (classification !== 'update') throw new Error('The update comparison could not be completed.')
+
+    if (typeof bridge.gitRoot !== 'function' || typeof bridge.git?.repoStatus !== 'function') {
+      const message = unavailableGitStatusInstructions(
+        pluginDir,
+        'this Desktop build cannot safely identify whether the install is a Git checkout'
+      )
+      notify({ kind: 'info', title: 'Bot Mode update available', message })
+      return { kind: 'manual', message, remote }
+    }
+
+    let gitRoot
+    try {
+      gitRoot = await bridge.gitRoot(pluginDir)
+    } catch {
+      const message = unavailableGitStatusInstructions(pluginDir, 'the Git checkout check failed')
+      notify({ kind: 'info', title: 'Bot Mode update available', message })
+      return { kind: 'manual', message, remote }
+    }
+    const repoStatus = await bridge.git.repoStatus(pluginDir)
+
+    if (repoStatus !== null) {
+      const instructions = gitInstallInstructions(pluginDir, repoStatus)
+      notify({ kind: 'info', title: 'Bot Mode update available — Git checkout', message: instructions })
+      return { kind: 'git', instructions, repoStatus, remote }
+    }
+
+    if (gitRoot !== null) {
+      const message = unavailableGitStatusInstructions(pluginDir, 'Git status is unavailable for this checkout')
+      notify({ kind: 'info', title: 'Bot Mode update available — Git status unavailable', message })
+      return { kind: 'manual', message, gitRoot, remote }
+    }
+
+    if (
+      typeof bridge.writeTextFile !== 'function' ||
+      typeof bridge.renamePath !== 'function' ||
+      typeof bridge.trashPath !== 'function'
+    ) {
+      const message = `An update is available, but this Desktop build cannot safely replace plugin files. Download plugin.js from ${remote.url}, replace ${installedPluginPath} manually, then reload Desktop plugins.`
+      notify({ kind: 'info', title: 'Bot Mode update available', message })
+      return { kind: 'manual', message, remote }
+    }
+
+    if (typeof dependencies.confirm !== 'function') {
+      return { kind: 'confirmation-required', installedPluginPath, remote }
+    }
+
+    const confirmed = await dependencies.confirm({ installedPluginPath, localSha, remote })
+    if (!confirmed) return { kind: 'cancelled', remote }
+
+    const unique = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`
+    const tempName = `plugin.js.update-${unique}.tmp`
+    const backupName = `plugin.js.backup-${unique}`
+    const tempPath = `${pluginDir}/${tempName}`
+    const backupPath = `${pluginDir}/${backupName}`
+
+    try {
+      await bridge.writeTextFile(tempPath, remote.source)
+      const tempSource = readDesktopPluginSource(await bridge.readFileText(tempPath))
+      if ((await gitBlobSha(tempSource)) !== remote.sha) {
+        throw new Error('its Git blob SHA did not match the update')
+      }
+    } catch (error) {
+      try {
+        await bridge.trashPath(tempPath)
+      } catch {}
+      throw new Error(`The temporary update could not be verified; the installed plugin was not changed: ${error?.message || error}`)
+    }
+
+    try {
+      await bridge.renamePath(installedPluginPath, backupName)
+    } catch (error) {
+      try {
+        await bridge.trashPath(tempPath)
+      } catch {}
+      throw error
+    }
+    try {
+      await bridge.renamePath(tempPath, 'plugin.js')
+    } catch (error) {
+      let rollbackError
+      try {
+        await bridge.renamePath(backupPath, 'plugin.js')
+      } catch (caught) {
+        rollbackError = caught
+      }
+      try {
+        await bridge.trashPath(tempPath)
+      } catch {}
+      if (rollbackError) {
+        throw new Error(
+          `The verified update could not be promoted, and the installed plugin could not be restored safely: ${rollbackError?.message || rollbackError}`
+        )
+      }
+      throw new Error(`The verified update could not be promoted; the installed plugin was restored: ${error?.message || error}`)
+    }
+
+    try {
+      const installedSource = readDesktopPluginSource(await bridge.readFileText(installedPluginPath))
+      if ((await gitBlobSha(installedSource)) !== remote.sha) {
+        throw new Error('its Git blob SHA did not match the update')
+      }
+    } catch (error) {
+      try {
+        const trashed = await bridge.trashPath(installedPluginPath)
+        if (trashed !== true) throw new Error('Desktop did not trash the invalid installed file')
+        await bridge.renamePath(backupPath, 'plugin.js')
+      } catch (rollbackError) {
+        throw new Error(
+          `The installed update failed final verification, and rollback could not be completed safely: ${rollbackError?.message || rollbackError}`
+        )
+      }
+      throw new Error(`The installed update failed final verification; the previous plugin was restored: ${error?.message || error}`)
+    }
+
+    try {
+      await bridge.trashPath(backupPath)
+    } catch {}
+
+    const message =
+      'Updated Bot Mode. Desktop watches plugin files and should reload it. If it does not, use Ctrl/Cmd+K → “Reload desktop plugins” or restart Desktop.'
+    notify({ kind: 'success', title: 'Bot Mode updated', message })
+    return { kind: 'applied', remote, installedPluginPath }
+  } catch (error) {
+    if (root && typeof localSource !== 'string') {
+      throw new Error(`The local Bot Mode plugin file is missing or unreadable: ${error?.message || error}`)
+    }
+    throw error
+  }
+}
+
+let botModeUpdateInFlight = null
+function checkBotModeUpdates(dependencies) {
+  if (botModeUpdateInFlight) return botModeUpdateInFlight
+
+  botModeUpdateInFlight = runBotModeUpdateCheck(dependencies).finally(() => {
+    botModeUpdateInFlight = null
+  })
+  return botModeUpdateInFlight
+}
+
 /** Captured in register() so components can reach plugin storage. */
 let pluginCtx = null
+
+const $checkingForBotModeUpdates = atom(false)
+async function requestBotModeUpdateCheck() {
+  if ($checkingForBotModeUpdates.get()) return
+
+  $checkingForBotModeUpdates.set(true)
+  try {
+    await checkBotModeUpdates({
+      bridge: typeof window === 'undefined' ? null : window.hermesDesktop,
+      fetch: typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : null,
+      notify: value => host.notify(value),
+      confirm: ({ installedPluginPath, remote }) =>
+        window.confirm(
+          `A Bot Mode update is available from main.\n\nSource: ${remote.url}\nInstalled file: ${installedPluginPath}\n\nReplace this copied plugin file now?`
+        )
+    })
+  } catch (error) {
+    host.notify({
+      kind: 'error',
+      title: 'Could not check for Bot Mode updates',
+      message: error instanceof Error ? error.message : String(error)
+    })
+  } finally {
+    $checkingForBotModeUpdates.set(false)
+  }
+}
 
 /** Live roster snapshot for imperative handlers (context menus). */
 const $lastRoster = atom([])
@@ -5925,6 +6284,7 @@ function BotsPane() {
   const [query, setQuery] = useState('')
   const hideBotChats = useValue($hideBotChats)
   const activityToasts = useValue($activityToasts)
+  const checkingForUpdates = useValue($checkingForBotModeUpdates)
   const sessionsWorkspaceName = useValue($botSessionsWorkspace)
   const groupChatName = useValue($groupChatWorkspace)
   const groupNeedsYou = useValue($groupNeedsYou)
@@ -6006,6 +6366,22 @@ function BotsPane() {
           jsxs('div', {
             className: 'flex items-center gap-0.5',
             children: [
+              jsx(Tip, {
+                label: 'Check for Bot Mode updates',
+                children: jsx('button', {
+                  type: 'button',
+                  title: 'Check for Bot Mode updates',
+                  'aria-label': 'Check for Bot Mode updates',
+                  'aria-busy': checkingForUpdates,
+                  disabled: checkingForUpdates,
+                  className:
+                    'flex size-6 items-center justify-center rounded-md text-(--ui-text-tertiary) transition-colors hover:bg-(--chrome-action-hover) hover:text-foreground disabled:cursor-wait disabled:opacity-60',
+                  onClick: () => void requestBotModeUpdateCheck(),
+                  children: checkingForUpdates
+                    ? jsx(GlyphSpinner, { spinner: 'breathe', className: 'text-[0.75rem]' })
+                    : jsx(Codicon, { name: 'cloud-download' })
+                })
+              }),
               jsx(Tip, {
                 label: activityToasts ? 'Activity toasts on — click to silence' : 'Activity toasts off — click to enable',
                 children: jsx('button', {
@@ -6362,6 +6738,17 @@ export default {
         run: () => {
           host.notify({ kind: 'info', message: 'Open the Bots pane and hit “New Agent”.' })
         }
+      }
+    })
+
+    ctx.register({
+      id: 'check-for-updates',
+      area: PALETTE_AREA,
+      data: {
+        id: `${ID}.check-for-updates`,
+        label: 'Check for Bot Mode updates',
+        keywords: ['bot', 'update', 'upgrade', 'plugin'],
+        run: () => void requestBotModeUpdateCheck()
       }
     })
 
